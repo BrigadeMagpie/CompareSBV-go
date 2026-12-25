@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/difflib"
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/matcher"
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/subtitle"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/difflib"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/matcher"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/subtitle"
 )
 
 // CompareResult contains the result of a comparison between two subtitle files.

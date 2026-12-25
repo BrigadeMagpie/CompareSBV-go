@@ -1,4 +1,4 @@
-module github.com/magpie-bridge-brigade/compare-sbv
+module github.com/BrigadeMagpie/CompareSBV-go
 
 go 1.21
 

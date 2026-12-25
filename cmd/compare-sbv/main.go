@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/compare"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/compare"
 )
 
 type cliOptions struct {

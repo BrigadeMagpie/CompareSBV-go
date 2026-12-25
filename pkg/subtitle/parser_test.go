@@ -30,6 +30,11 @@ func TestTimestampToMilliseconds(t *testing.T) {
 			want:  5025678,
 		},
 		{
+			name:  "single-digit hour and float-sensitive millis",
+			input: "0:00:01.140",
+			want:  1140,
+		},
+		{
 			name:    "invalid format",
 			input:   "invalid",
 			wantErr: true,
@@ -129,6 +134,35 @@ Line 2
 	}
 	if len(subs[1].Text) != 2 {
 		t.Errorf("Second subtitle should have 2 lines, got %d", len(subs[1].Text))
+	}
+}
+
+// TestParseSBVEdgeCases tests single-digit hours, BOM, empty subtitles, and trailing spaces.
+func TestParseSBVEdgeCases(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "edge.sbv")
+
+	content := "\ufeff0:00:01.140,0:00:03.290\r\nLine with trailing space \r\n\r\n0:00:04.000,0:00:05.000\r\n\r\n0:00:06.000,0:00:07.000\r\nLast line"
+	if err := os.WriteFile(testFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	subs, err := ParseSBV(testFile)
+	if err != nil {
+		t.Fatalf("ParseSBV() error = %v", err)
+	}
+
+	if len(subs) != 2 {
+		t.Fatalf("Expected 2 subtitles (empty skipped), got %d", len(subs))
+	}
+	if subs[0].Start != "00:00:01.140" || subs[0].End != "00:00:03.290" {
+		t.Errorf("Expected normalized timestamps, got %s,%s", subs[0].Start, subs[0].End)
+	}
+	if subs[0].GetText() != "Line with trailing space " {
+		t.Errorf("Expected trailing space preserved, got %q", subs[0].GetText())
+	}
+	if subs[1].Start != "00:00:06.000" || subs[1].GetText() != "Last line" {
+		t.Errorf("Unexpected last subtitle: %+v", subs[1])
 	}
 }
 

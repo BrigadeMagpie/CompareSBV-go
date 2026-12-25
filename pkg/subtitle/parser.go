@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 )
+
+var timestampRangeRe = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2}\.\d{3},\d{1,2}:\d{2}:\d{2}\.\d{3}$`)
 
 // Subtitle represents a single subtitle/caption with start time, end time, and text.
 type Subtitle struct {
@@ -20,7 +22,8 @@ type Subtitle struct {
 type SubtitleList []*Subtitle
 
 // ParseSBV parses an SBV (SubRip Video) subtitle file and returns a list of subtitles.
-// SBV format similar to WebVTT but with different timestamp format (HH:MM:SS.mmm).
+// SBV format uses comma-separated timestamp ranges (H:MM:SS.mmm,H:MM:SS.mmm or HH:MM:SS.mmm,HH:MM:SS.mmm)
+// and normalizes timestamps to HH:MM:SS.mmm. Empty subtitle blocks are skipped.
 func ParseSBV(filePath string) (SubtitleList, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -30,9 +33,16 @@ func ParseSBV(filePath string) (SubtitleList, error) {
 
 	var subtitles SubtitleList
 	scanner := bufio.NewScanner(file)
+	// Allow long subtitle lines if encountered.
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
+	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\ufeff")
+			firstLine = false
+		}
 
 		// Check if line is a timestamp range
 		if isTimestampRange(line) {
@@ -41,7 +51,7 @@ func ParseSBV(filePath string) (SubtitleList, error) {
 				continue
 			}
 
-			// Collect text lines
+			// Collect text lines until the next blank line
 			var textLines []string
 			for scanner.Scan() {
 				textLine := scanner.Text()
@@ -68,56 +78,72 @@ func ParseSBV(filePath string) (SubtitleList, error) {
 	return subtitles, nil
 }
 
-// isTimestampRange checks if a line contains a valid timestamp range (HH:MM:SS.mmm,HH:MM:SS.mmm).
+// isTimestampRange checks if a line contains a valid timestamp range (H:MM:SS.mmm,H:MM:SS.mmm or HH:MM:SS.mmm,HH:MM:SS.mmm).
 func isTimestampRange(line string) bool {
-	// Pattern: HH:MM:SS.mmm,HH:MM:SS.mmm
-	pattern := `^\d{2}:\d{2}:\d{2}\.\d{3},\d{2}:\d{2}:\d{2}\.\d{3}`
-	matched, _ := regexp.MatchString(pattern, line)
-	return matched
+	return timestampRangeRe.MatchString(strings.TrimSpace(line))
 }
 
 // parseTimestamps extracts start and end timestamps from a timestamp range line.
+// Normalizes them to 2-digit format (HH:MM:SS.mmm).
 func parseTimestamps(line string) (string, string, error) {
-	parts := strings.Split(line, ",")
+	parts := strings.Split(strings.TrimSpace(line), ",")
 	if len(parts) != 2 {
 		return "", "", fmt.Errorf("invalid timestamp format")
 	}
-	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
+	start := normalizeTimestamp(strings.TrimSpace(parts[0]))
+	end := normalizeTimestamp(strings.TrimSpace(parts[1]))
+	return start, end, nil
 }
 
-// TimestampToMilliseconds converts a timestamp string (HH:MM:SS.mmm) to milliseconds.
+// normalizeTimestamp converts a timestamp to HH:MM:SS.mmm format with 2-digit hours.
+func normalizeTimestamp(ts string) string {
+	ms, err := TimestampToMilliseconds(ts)
+	if err != nil {
+		return ts
+	}
+	return MillisecondsToTimestamp(ms)
+}
+
+// TimestampToMilliseconds converts a timestamp string (H:MM:SS.mmm or HH:MM:SS.mmm) to milliseconds.
 func TimestampToMilliseconds(ts string) (int64, error) {
-	parts := strings.Split(ts, ":")
-	if len(parts) != 3 {
-		return 0, fmt.Errorf("invalid timestamp format")
+	hmsAndMS := strings.Split(ts, ".")
+	if len(hmsAndMS) != 2 {
+		return 0, fmt.Errorf("invalid timestamp format: %q", ts)
 	}
 
-	var hours, minutes int64
-	var seconds float64
-	_, err := fmt.Sscanf(parts[0], "%d", &hours)
-	if err != nil {
-		return 0, err
-	}
-	_, err = fmt.Sscanf(parts[1], "%d", &minutes)
-	if err != nil {
-		return 0, err
-	}
-	_, err = fmt.Sscanf(parts[2], "%f", &seconds)
-	if err != nil {
-		return 0, err
+	hmsParts := strings.Split(hmsAndMS[0], ":")
+	if len(hmsParts) != 3 {
+		return 0, fmt.Errorf("invalid timestamp format: %q", ts)
 	}
 
-	totalMS := (hours*60+minutes)*60*1000 + int64(seconds*1000)
-	return totalMS, nil
+	hours, err := strconv.ParseInt(hmsParts[0], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid hours in %q: %w", ts, err)
+	}
+	minutes, err := strconv.ParseInt(hmsParts[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid minutes in %q: %w", ts, err)
+	}
+	seconds, err := strconv.ParseInt(hmsParts[2], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid seconds in %q: %w", ts, err)
+	}
+	millis, err := strconv.ParseInt(hmsAndMS[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid milliseconds in %q: %w", ts, err)
+	}
+
+	return ((hours*60+minutes)*60+seconds)*1000 + millis, nil
 }
 
 // MillisecondsToTimestamp converts milliseconds to a timestamp string (HH:MM:SS.mmm).
 func MillisecondsToTimestamp(ms int64) string {
-	duration := time.Duration(ms) * time.Millisecond
-	hours := int(duration.Hours())
-	minutes := int(duration.Minutes()) % 60
-	seconds := int(duration.Seconds()) % 60
-	milliseconds := int(duration.Milliseconds()) % 1000
+	hours := ms / 3600000
+	ms %= 3600000
+	minutes := ms / 60000
+	ms %= 60000
+	seconds := ms / 1000
+	milliseconds := ms % 1000
 
 	return fmt.Sprintf("%02d:%02d:%02d.%03d", hours, minutes, seconds, milliseconds)
 }

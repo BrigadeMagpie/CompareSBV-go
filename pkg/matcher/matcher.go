@@ -1,14 +1,19 @@
 package matcher
 
 import (
+	"math"
+	"strings"
+	"unicode"
+
+	"github.com/magpie-bridge-brigade/compare-sbv/pkg/difflib"
 	"github.com/magpie-bridge-brigade/compare-sbv/pkg/subtitle"
 )
 
-// Block represents a matching block between two subtitle blocks.
-// Match: whether the blocks are considered matched
-// B1: subtitles from first file
-// B2: subtitles from second file
-// PassNum: which pass number this was created in
+// Block represents a matching block between two subtitle lists.
+// Match: whether the blocks are considered matched.
+// B1: subtitles from first file.
+// B2: subtitles from second file.
+// PassNum: which pass number this was created in.
 type Block struct {
 	Match   bool
 	B1      []*subtitle.Subtitle
@@ -21,7 +26,7 @@ type SubtitleMatcher interface {
 	Match(passNum int, blocks []Block) []Block
 }
 
-// IdenticalTimeRangeSubtitleMatcher matches subtitles with identical time ranges.
+// IdenticalTimeRangeSubtitleMatcher matches subtitles with identical start and end time ranges.
 type IdenticalTimeRangeSubtitleMatcher struct{}
 
 // NewIdenticalTimeRangeSubtitleMatcher creates a new IdenticalTimeRangeSubtitleMatcher.
@@ -43,7 +48,7 @@ func (m *IdenticalTimeRangeSubtitleMatcher) Match(passNum int, blocks []Block) [
 	return result
 }
 
-// matchBlocks performs the matching logic for unmatched blocks.
+// matchBlocks matches subtitles with identical start and end timestamps.
 func (m *IdenticalTimeRangeSubtitleMatcher) matchBlocks(passNum int, b1, b2 []*subtitle.Subtitle) []Block {
 	var result []Block
 
@@ -66,14 +71,14 @@ func (m *IdenticalTimeRangeSubtitleMatcher) matchBlocks(passNum int, b1, b2 []*s
 
 		if s1.Start == s2.Start {
 			if s1.End == s2.End {
-				// Exact match
+				// Exact time range match
 				if len(block1) > 0 || len(block2) > 0 {
 					result = append(result, Block{Match: false, B1: block1, B2: block2, PassNum: passNum})
 					block1, block2 = nil, nil
 				}
 				result = append(result, Block{Match: true, B1: []*subtitle.Subtitle{s1}, B2: []*subtitle.Subtitle{s2}, PassNum: passNum})
 			} else {
-				// Same start, different end
+				// Same start time, different end time
 				block1 = append(block1, s1)
 				block2 = append(block2, s2)
 			}
@@ -88,7 +93,6 @@ func (m *IdenticalTimeRangeSubtitleMatcher) matchBlocks(passNum int, b1, b2 []*s
 		}
 	}
 
-	// Append remaining subtitles
 	if i1 < len(b1) {
 		block1 = append(block1, b1[i1:]...)
 	}
@@ -103,7 +107,8 @@ func (m *IdenticalTimeRangeSubtitleMatcher) matchBlocks(passNum int, b1, b2 []*s
 	return result
 }
 
-// DiffSubtitleMatcher uses text diffing to find matching subtitles.
+// DiffSubtitleMatcher uses Python-compatible difflib.Differ single-line diffing
+// to match similar subtitles across unmatched blocks.
 type DiffSubtitleMatcher struct{}
 
 // NewDiffSubtitleMatcher creates a new DiffSubtitleMatcher.
@@ -128,121 +133,93 @@ func (m *DiffSubtitleMatcher) Match(passNum int, blocks []Block) []Block {
 	return result
 }
 
-// DiffOp represents a single diff operation
-type DiffOp struct {
-	Op   byte   // ' ', '-', '+', '?'
-	Text string
-}
-
-// matchBlock performs the diff-based matching for a single unmatched block.
+// matchBlock mirrors Python's DiffSubtitleMatcher.match for a single unmatched block.
 func (m *DiffSubtitleMatcher) matchBlock(passNum int, b1, b2 []*subtitle.Subtitle) []Block {
+	lines1 := subtitlesToLines(b1)
+	lines2 := subtitlesToLines(b2)
+
+	diff := difflib.NewDiffer().Compare(lines1, lines2)
+
 	var result []Block
-
-	// Extract texts from subtitles
-	texts1 := make([]string, len(b1))
-	texts2 := make([]string, len(b2))
-	for i, s := range b1 {
-		texts1[i] = s.GetText()
-	}
-	for i, s := range b2 {
-		texts2[i] = s.GetText()
-	}
-
-	// Get diff operations
-	diffs := diffTexts(texts1, texts2)
-
-	var b []*subtitle.Subtitle
+	var buf []string
 	usable := false
 
-	for _, op := range diffs {
-		code := op.Op
-		text := op.Text
-
-		if code == ' ' {
-			// Matching line
-			result = append(result, Block{Match: true, B1: []*subtitle.Subtitle{findSubtitleWithText(b1, text)}, 
-				B2: []*subtitle.Subtitle{findSubtitleWithText(b2, text)}, PassNum: passNum})
+	for _, line := range diff {
+		if len(line) < 2 {
 			continue
 		}
+		code := line[0]
+		s := line[2:]
 
-		if code == '-' || code == '+' {
-			b = append(b, findSubtitleWithText(append(b1, b2...), text))
-		}
-
-		if code == '?' {
-			if len(b) == 0 {
+		switch code {
+		case ' ':
+			sub := lineToSubtitle(s)
+			result = append(result, Block{
+				Match:   true,
+				B1:      []*subtitle.Subtitle{sub},
+				B2:      []*subtitle.Subtitle{sub},
+				PassNum: passNum,
+			})
+			continue
+		case '-', '+':
+			buf = append(buf, line)
+		case '?':
+			if len(buf) == 0 {
 				continue
 			}
 			usable = true
+		}
 
-			if usable && len(b) >= 2 {
-				lastOp := b[len(b)-1]
-				firstOps := b[:len(b)-1]
-
-				if len(firstOps) > 0 {
-					result = append(result, Block{Match: false, B1: firstOps, B2: []*subtitle.Subtitle{}, PassNum: passNum})
+		if usable && len(buf) > 0 {
+			lastLine := buf[len(buf)-1]
+			if lastLine[0] == '+' {
+				if len(buf) > 2 {
+					fb1, fb2 := parseDiffToBlocks(buf[:len(buf)-2])
+					result = append(result, Block{Match: false, B1: fb1, B2: fb2, PassNum: passNum})
 				}
-				result = append(result, Block{Match: true, B1: []*subtitle.Subtitle{lastOp}, B2: []*subtitle.Subtitle{}, PassNum: passNum})
-
+				start := len(buf) - 2
+				if start < 0 {
+					start = 0
+				}
+				mb1, mb2 := parseDiffToBlocks(buf[start:])
+				result = append(result, Block{Match: true, B1: mb1, B2: mb2, PassNum: passNum})
 				usable = false
-				b = nil
+				buf = nil
 			}
 		}
 	}
 
-	if len(b) > 0 {
-		result = append(result, Block{Match: false, B1: b, B2: []*subtitle.Subtitle{}, PassNum: passNum})
+	if len(buf) > 0 {
+		fb1, fb2 := parseDiffToBlocks(buf)
+		result = append(result, Block{Match: false, B1: fb1, B2: fb2, PassNum: passNum})
 	}
 
 	return result
 }
 
-// diffTexts performs a simple text diff between two lists of strings.
-func diffTexts(texts1, texts2 []string) []DiffOp {
-	var result []DiffOp
-
-	// Simple implementation - can be enhanced with better diff algorithm
-	for i := 0; i < len(texts1); i++ {
-		found := false
-		for j := 0; j < len(texts2); j++ {
-			if texts1[i] == texts2[j] {
-				result = append(result, DiffOp{Op: ' ', Text: texts1[i]})
-				found = true
-				break
-			}
+func parseDiffToBlocks(diff []string) ([]*subtitle.Subtitle, []*subtitle.Subtitle) {
+	var b1, b2 []*subtitle.Subtitle
+	for _, d := range diff {
+		if len(d) < 2 {
+			continue
 		}
-		if !found {
-			result = append(result, DiffOp{Op: '-', Text: texts1[i]})
-		}
-	}
-
-	for j := 0; j < len(texts2); j++ {
-		found := false
-		for i := 0; i < len(texts1); i++ {
-			if texts1[i] == texts2[j] {
-				found = true
-				break
-			}
-		}
-		if !found {
-			result = append(result, DiffOp{Op: '+', Text: texts2[j]})
+		code := d[0]
+		sub := lineToSubtitle(d[2:])
+		switch code {
+		case ' ':
+			b1 = append(b1, sub)
+			b2 = append(b2, sub)
+		case '-':
+			b1 = append(b1, sub)
+		case '+':
+			b2 = append(b2, sub)
 		}
 	}
-
-	return result
+	return b1, b2
 }
 
-// findSubtitleWithText finds a subtitle with the given text.
-func findSubtitleWithText(subtitles []*subtitle.Subtitle, text string) *subtitle.Subtitle {
-	for _, s := range subtitles {
-		if s.GetText() == text {
-			return s
-		}
-	}
-	return &subtitle.Subtitle{}
-}
-
-// FuzzyTimeRangeSubtitleMatcher uses LCS algorithm for fuzzy time range matching.
+// FuzzyTimeRangeSubtitleMatcher uses a modified Longest Common Subsequence algorithm
+// to fuzzy-match subtitle time ranges.
 type FuzzyTimeRangeSubtitleMatcher struct{}
 
 // NewFuzzyTimeRangeSubtitleMatcher creates a new FuzzyTimeRangeSubtitleMatcher.
@@ -269,7 +246,6 @@ func (m *FuzzyTimeRangeSubtitleMatcher) Match(passNum int, blocks []Block) []Blo
 		pairs := m.lcs(trVals1, trVals2)
 
 		i1, i2 := 0, 0
-
 		for _, pair := range pairs {
 			j1, j2 := pair[0], pair[1]
 			_b1 := b1[i1:j1]
@@ -279,7 +255,12 @@ func (m *FuzzyTimeRangeSubtitleMatcher) Match(passNum int, blocks []Block) []Blo
 				result = append(result, Block{Match: false, B1: _b1, B2: _b2, PassNum: passNum})
 			}
 
-			result = append(result, Block{Match: true, B1: []*subtitle.Subtitle{b1[j1]}, B2: []*subtitle.Subtitle{b2[j2]}, PassNum: passNum})
+			result = append(result, Block{
+				Match:   true,
+				B1:      []*subtitle.Subtitle{b1[j1]},
+				B2:      []*subtitle.Subtitle{b2[j2]},
+				PassNum: passNum,
+			})
 			i1 = j1 + 1
 			i2 = j2 + 1
 		}
@@ -308,9 +289,8 @@ type SubtitleWithTimeRange struct {
 	TimeRange TimeRange
 }
 
-// appendTRVals converts subtitles to subtitle + time range pairs.
 func (m *FuzzyTimeRangeSubtitleMatcher) appendTRVals(subs []*subtitle.Subtitle) []SubtitleWithTimeRange {
-	var result []SubtitleWithTimeRange
+	result := make([]SubtitleWithTimeRange, 0, len(subs))
 	for _, s := range subs {
 		start, _ := subtitle.TimestampToMilliseconds(s.Start)
 		end, _ := subtitle.TimestampToMilliseconds(s.End)
@@ -322,63 +302,55 @@ func (m *FuzzyTimeRangeSubtitleMatcher) appendTRVals(subs []*subtitle.Subtitle) 
 	return result
 }
 
-// lcs finds the longest common subsequence with scoring.
 func (m *FuzzyTimeRangeSubtitleMatcher) lcs(x, y []SubtitleWithTimeRange) [][2]int {
 	lenX := len(x)
 	lenY := len(y)
 
-	// Build scoring matrix
-	m_ := make([][]float64, lenX+1)
-	M := make([][]float64, lenX+1)
-	for i := range m_ {
-		m_[i] = make([]float64, lenY+1)
-		M[i] = make([]float64, lenY+1)
+	mScoreMatrix := make([][]float64, lenX+1)
+	dp := make([][]float64, lenX+1)
+	for i := range mScoreMatrix {
+		mScoreMatrix[i] = make([]float64, lenY+1)
+		dp[i] = make([]float64, lenY+1)
 	}
 
 	for i := 1; i <= lenX; i++ {
 		for j := 1; j <= lenY; j++ {
 			score := m.score(x[i-1].TimeRange, y[j-1].TimeRange)
-			m_[i][j] = score
-			M[i][j] = maxF(M[i-1][j], M[i][j-1], score+M[i-1][j-1])
+			mScoreMatrix[i][j] = score
+			dp[i][j] = maxF(dp[i-1][j], dp[i][j-1], score+dp[i-1][j-1])
 		}
 	}
 
-	// Backtrack to find pairs
 	var pairs [][2]int
 	i, j := lenX, lenY
-
 	for i > 0 && j > 0 {
-		mScore := M[i][j]
-		if mScore == M[i-1][j] {
+		mScore := dp[i][j]
+		if mScore == dp[i-1][j] {
 			i--
-		} else if mScore == M[i][j-1] {
+		} else if mScore == dp[i][j-1] {
 			j--
-		} else if mScore == (M[i-1][j-1] + m_[i][j]) {
-			if m_[i][j] >= 1 {
-				pairs = append([][2]int{{i - 1, j - 1}}, pairs...)
+		} else if mScore == (dp[i-1][j-1] + mScoreMatrix[i][j]) {
+			if mScoreMatrix[i][j] >= 1 {
+				pairs = append(pairs, [2]int{i - 1, j - 1})
 			}
 			i--
 			j--
 		} else {
-			i--
-			j--
+			break
 		}
+	}
+
+	// Reverse pairs so they are in ascending order.
+	for l, r := 0, len(pairs)-1; l < r; l, r = l+1, r-1 {
+		pairs[l], pairs[r] = pairs[r], pairs[l]
 	}
 
 	return pairs
 }
 
-// score calculates similarity score between two time ranges.
 func (m *FuzzyTimeRangeSubtitleMatcher) score(x, y TimeRange) float64 {
 	dx := x.End - x.Start
 	dy := y.End - y.Start
-
-	if dx < 0 {
-		dx = -dx
-	}
-	if dy < 0 {
-		dy = -dy
-	}
 
 	minDur := dx
 	if dy < minDur {
@@ -394,51 +366,80 @@ func (m *FuzzyTimeRangeSubtitleMatcher) score(x, y TimeRange) float64 {
 	}
 
 	top := float64(minDur) / float64(maxDur)
+	xMid := float64(x.Start) + float64(x.End-x.Start)/2.0
+	yMid := float64(y.Start) + float64(y.End-y.Start)/2.0
+	r := math.Abs(xMid-yMid) + 1.0
 
-	xMid := x.Start + (x.End-x.Start)/2
-	yMid := y.Start + (y.End-y.Start)/2
-
-	r := float64(absInt64(xMid - yMid)) + 1
-
-	return top * 10000 / r
+	return top * 10000.0 / r
 }
 
-// Helper functions
 func maxF(a, b, c float64) float64 {
-	if a > b {
-		if a > c {
-			return a
-		}
-		return c
+	if a >= b && a >= c {
+		return a
 	}
-	if b > c {
+	if b >= c {
 		return b
 	}
 	return c
 }
 
-func absInt64(x int64) int64 {
-	if x < 0 {
-		return -x
+// normalizeSubtitles strips trailing whitespace from each subtitle line,
+// matching Python's sbv_to_block(): lines = [line.rstrip() for line in caption.lines].
+func normalizeSubtitles(subs subtitle.SubtitleList) []*subtitle.Subtitle {
+	out := make([]*subtitle.Subtitle, len(subs))
+	for i, s := range subs {
+		lines := make([]string, len(s.Text))
+		for j, line := range s.Text {
+			lines[j] = strings.TrimRightFunc(line, unicode.IsSpace)
+		}
+		out[i] = &subtitle.Subtitle{
+			Start: s.Start,
+			End:   s.End,
+			Text:  lines,
+		}
 	}
-	return x
+	return out
 }
 
-// Merge applies all matchers to merge two subtitle lists.
+func subtitlesToLines(subs []*subtitle.Subtitle) []string {
+	lines := make([]string, len(subs))
+	for i, s := range subs {
+		lines[i] = s.Start + "," + s.End + " " + strings.Join(s.Text, `\n`)
+	}
+	return lines
+}
+
+func lineToSubtitle(line string) *subtitle.Subtitle {
+	idx := strings.IndexByte(line, ' ')
+	if idx == -1 {
+		return &subtitle.Subtitle{}
+	}
+	tsr := line[:idx]
+	rawText := line[idx+1:]
+	parts := strings.SplitN(tsr, ",", 2)
+	if len(parts) != 2 {
+		return &subtitle.Subtitle{}
+	}
+	return &subtitle.Subtitle{
+		Start: parts[0],
+		End:   parts[1],
+		Text:  strings.Split(rawText, `\n`),
+	}
+}
+
+// Merge applies all matchers in sequence to merge two subtitle lists.
 func Merge(subs1, subs2 subtitle.SubtitleList, matchers []SubtitleMatcher) []Block {
-	// Convert subtitles to initial blocks
 	blocks := []Block{
 		{
 			Match:   false,
-			B1:      subs1,
-			B2:      subs2,
+			B1:      normalizeSubtitles(subs1),
+			B2:      normalizeSubtitles(subs2),
 			PassNum: 0,
 		},
 	}
 
-	// Apply each matcher
-	for i, matcher := range matchers {
-		blocks = matcher.Match(i+1, blocks)
+	for i, m := range matchers {
+		blocks = m.Match(i+1, blocks)
 	}
 
 	return blocks

@@ -3,7 +3,7 @@ package matcher
 import (
 	"testing"
 
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/subtitle"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/subtitle"
 )
 
 func sub(start, end string, lines ...string) *subtitle.Subtitle {

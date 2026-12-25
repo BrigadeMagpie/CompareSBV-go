@@ -5,8 +5,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/difflib"
-	"github.com/magpie-bridge-brigade/compare-sbv/pkg/subtitle"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/difflib"
+	"github.com/BrigadeMagpie/CompareSBV-go/pkg/subtitle"
 )
 
 // Block represents a matching block between two subtitle lists.
